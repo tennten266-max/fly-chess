@@ -1,0 +1,41 @@
+Fly Chess
+Copyright (c) 2026 tennten266-max
+
+This project is a derivative work based on:
+  Fly Meijin (fly-shogi)
+  Copyright (c) 2026 nyoki-mtl
+  https://github.com/nyoki-mtl/fly-shogi
+  Licensed under the GNU General Public License, version 3 only (GPL-3.0-only).
+
+Project code is licensed under the GNU General Public License, version 3 only
+(GPL-3.0-only), except third-party dependencies retaining their own notices.
+See LICENSE for the full license text.
+
+Summary of modifications from fly-shogi (2026-12):
+- Ported the Leaky Integrate-and-Fire (LIF) spiking simulation, KC->MBON
+  plasticity circuit, and dopamine-inspired local learning rule (policy-reward)
+  from Rust to TypeScript / Web Workers for browser execution.
+- Replaced shogi-specific rules, board encoding, and move decoding with chess
+  rules (chess.js), turn-relative chess feature encoding, and UCI structured
+  move decoding.
+- Adapted the 3D fly brain canvas visualization, nectar reservoir, and gold
+  reward-wave animation to integrate with a Chess.com-style chess interface.
+- Replaced DL Suisho with Stockfish 19 / Stockfish 19 Lite (WebAssembly) for
+  independently configurable Opponent and Teacher AI roles.
+
+Third-party components and scientific data:
+- Stockfish / stockfish.js (https://github.com/nmrugg/stockfish.js)
+  Licensed under GPL-3.0.
+- chess.js (https://github.com/jhlywa/chess.js)
+  Licensed under BSD-2-Clause.
+- React / React DOM
+  Licensed under MIT.
+- MaleCNS v1.0 measured soma coordinates (`body-annotations-male-cns-v1.0-minconf-0.5.feather`)
+  by FlyEM (HHMI Janelia), University of Cambridge, MRC Laboratory of Molecular
+  Biology, Google Research and collaborators, licensed under CC BY 4.0
+  (https://male-cns.janelia.org/, https://creativecommons.org/licenses/by/4.0/).
+  Processed in `public/malecns-atlas-4500.json` by filtering non-glial brain
+  neurons (`not vnc`, `z < 65000`), normalizing `somaLocation` identically to
+  `fly-shogi`, and deterministically extracting 4,499 measured nodes (KC 2,048,
+  MBON 96, DAN 120, Other 2,235; 1 MBON with missing soma omitted). Synaptic
+  connectivity remains a synthetic 4,500-neuron CSR circuit. See docs/attribution.md.
