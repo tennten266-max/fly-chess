@@ -1,6 +1,6 @@
 /**
- * Fly Chess — Main application shell (Phase 2: Chess.com-style UI, separated
- * Opponent / Teacher AI / Learning config, and Stockfish 19 / 19 Lite WASM).
+ * Fly Chess — Main application shell (Phase 4: Dopamine local learning,
+ * IndexedDB weight persistence, per-game recording, and MaleCNS v1.0 3D atlas).
  *
  * Copyright (C) 2026 tennten266-max
  * Derived from Fly Meijin (fly-shogi), Copyright (C) 2026 nyoki-mtl.
@@ -12,8 +12,10 @@ import { Chess, Square } from 'chess.js';
 import { Brain, Info } from 'lucide-react';
 import { BrainClient } from './brain/brainClient';
 import type { BrainAtlas } from './brain/connectome';
+import { CONNECTOME_VERSION } from './brain/dopamine';
 import type { FlyTelemetry } from './brain/plasticity';
-import { BrainCanvas } from './components/BrainCanvas';
+import type { ExportedLearningPayload, LearningStatsSnapshot } from './brain/workerProtocol';
+import { BrainCanvas, type RewardPulseEvent } from './components/BrainCanvas';
 import { ChessBoard } from './components/ChessBoard';
 import { GameSetupPanel } from './components/GameSetupPanel';
 import { MoveHistoryPanel } from './components/MoveHistoryPanel';
@@ -21,22 +23,92 @@ import { PlayerBar } from './components/PlayerBar';
 import { applyUciMove, getTermination, moveToUci, PromotionPiece } from './chess/rules';
 import { EnginePool } from './engine/enginePool';
 import {
+  IndexedDbLearningStore,
+  MODEL_VERSION,
+  type LearningHistoryEntry,
+  type PersistedLearningState,
+} from './storage/learningStore';
+import {
   DEFAULT_GAME_CONFIG,
   type GameConfig,
+  type GameRecord,
+  type GameResult,
   type MoveEntry,
   type PieceColor,
+  type TerminationReason,
+  type WeightSnapshotSummary,
 } from './types/game';
+
+function toPersistedState(payload: ExportedLearningPayload, savedAt: number): PersistedLearningState {
+  return {
+    id: 'current',
+    modelVersion: MODEL_VERSION,
+    connectomeVersion: CONNECTOME_VERSION,
+    edgeCount: payload.edgeCount,
+    initialGains: payload.initialGains,
+    gains: payload.gains,
+    samples: payload.samples,
+    updates: payload.updates,
+    teacherUpdates: payload.teacherUpdates,
+    outcomeUpdates: payload.outcomeUpdates,
+    teacherBaseline: payload.teacherBaseline,
+    outcomeBaseline: payload.outcomeBaseline,
+    cumulativeTeacherReward: payload.cumulativeTeacherReward,
+    cumulativeOutcomeReward: payload.cumulativeOutcomeReward,
+    cumulativeReward: payload.cumulativeReward,
+    lastLearnedAt: payload.lastLearnedAt,
+    lastSavedAt: savedAt,
+    checksum: payload.checksum,
+  };
+}
+
+function formatTime(ts: number | null): string {
+  if (!ts) return '未保存';
+  const d = new Date(ts);
+  return d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 
 export const App: React.FC = () => {
   const chessRef = useRef<Chess>(new Chess());
   const enginePoolRef = useRef<EnginePool>(new EnginePool());
   const brainClientRef = useRef<BrainClient>(new BrainClient());
+  const storeRef = useRef<IndexedDbLearningStore>(new IndexedDbLearningStore());
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
   const gameSessionRef = useRef<number>(0);
+
+  // Per-game tracking refs for GameRecord
+  const gameMetaRef = useRef<{
+    id: string;
+    startedAt: number;
+    weightsBefore: WeightSnapshotSummary | null;
+    totalReward: number;
+    rewardCount: number;
+    learningUpdates: number;
+    teacherAgreementCount: number;
+    teacherEvaluatedMoves: number;
+    uciMoves: string[];
+    finalized: boolean;
+  }>({
+    id: '',
+    startedAt: 0,
+    weightsBefore: null,
+    totalReward: 0,
+    rewardCount: 0,
+    learningUpdates: 0,
+    teacherAgreementCount: 0,
+    teacherEvaluatedMoves: 0,
+    uciMoves: [],
+    finalized: true,
+  });
 
   const [atlas, setAtlas] = useState<BrainAtlas | null>(null);
   const [telemetry, setTelemetry] = useState<FlyTelemetry | null>(null);
   const [telemetrySeq, setTelemetrySeq] = useState<number>(0);
   const [clearSeq, setClearSeq] = useState<number>(0);
+  const [rewardEvent, setRewardEvent] = useState<RewardPulseEvent | null>(null);
+  const [learningStats, setLearningStats] = useState<LearningStatsSnapshot | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [draftConfig, setDraftConfig] = useState<GameConfig>(DEFAULT_GAME_CONFIG);
   const [activeConfig, setActiveConfig] = useState<GameConfig>(DEFAULT_GAME_CONFIG);
   const [fen, setFen] = useState<string>(() => chessRef.current.fen());
@@ -60,11 +132,71 @@ export const App: React.FC = () => {
   const opponentColor: PieceColor = activeConfig.flyColor === 'b' ? 'w' : 'b';
   const boardOrientation: PieceColor = activeConfig.opponent === 'human' ? opponentColor : 'w';
 
-  // Initialize Fly Brain Web Worker, load MaleCNS v1.0 measured atlas with Synthetic fallback
+  const persistCurrentLearningState = useCallback(
+    (historyEntry?: LearningHistoryEntry): Promise<void> => {
+      // Strictly serialize exportState -> saveState so stale snapshots can never overwrite newer weights
+      const run = async () => {
+        try {
+          const exported = await brainClientRef.current.exportState();
+          const savedAt = Date.now();
+          await storeRef.current.saveState(toPersistedState(exported, savedAt), historyEntry);
+          setLastSavedAt(savedAt);
+          setStorageError(null);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setStorageError(`IndexedDB 保存エラー: ${msg}`);
+        }
+      };
+      const next = persistQueueRef.current.then(run, run);
+      persistQueueRef.current = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    },
+    [],
+  );
+
+  // Register IndexedDB restorer (used both on initial boot AND on Worker recreation),
+  // then initialize Fly Brain Worker and load MaleCNS v1.0 measured atlas.
   useEffect(() => {
     const pool = enginePoolRef.current;
     const brain = brainClientRef.current;
+    const store = storeRef.current;
     let cancelled = false;
+
+    brain.setStateRestorer(async (expectedEdgeCount) => {
+      try {
+        const loaded = await store.loadState(expectedEdgeCount);
+        if (!loaded.state) {
+          return { payload: null, lastSavedAt: null, warning: loaded.warning };
+        }
+        return {
+          payload: {
+            initialGains: loaded.state.initialGains,
+            gains: loaded.state.gains,
+            samples: loaded.state.samples,
+            updates: loaded.state.updates,
+            teacherUpdates: loaded.state.teacherUpdates,
+            outcomeUpdates: loaded.state.outcomeUpdates,
+            teacherBaseline: loaded.state.teacherBaseline,
+            outcomeBaseline: loaded.state.outcomeBaseline,
+            cumulativeTeacherReward: loaded.state.cumulativeTeacherReward,
+            cumulativeOutcomeReward: loaded.state.cumulativeOutcomeReward,
+            cumulativeReward: loaded.state.cumulativeReward,
+            lastLearnedAt: loaded.state.lastLearnedAt,
+          },
+          lastSavedAt: loaded.state.lastSavedAt,
+          warning: loaded.warning,
+        };
+      } catch (err) {
+        return {
+          payload: null,
+          lastSavedAt: null,
+          warning: `IndexedDB 復元エラー: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    });
 
     const loadMeasuredAtlas = async (): Promise<BrainAtlas | null> => {
       try {
@@ -86,14 +218,18 @@ export const App: React.FC = () => {
     };
 
     Promise.all([brain.init(), loadMeasuredAtlas()])
-      .then(([{ atlas: syntheticAtlas }, measuredAtlas]) => {
-        if (!cancelled) {
-          setAtlas(measuredAtlas ?? syntheticAtlas);
-        }
+      .then(([initRes, measuredAtlas]) => {
+        if (cancelled) return;
+        setAtlas(measuredAtlas ?? initRes.atlas);
+        setLearningStats(initRes.stats);
+        if (initRes.lastSavedAt) setLastSavedAt(initRes.lastSavedAt);
+        if (initRes.warning) setStorageError(initRes.warning);
       })
       .catch((err) => {
         if (!cancelled) {
-          setStatusText(`Fly Brain Worker 初期化エラー: ${err instanceof Error ? err.message : String(err)}`);
+          setStatusText(
+            `Fly Brain Worker 初期化エラー: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
       });
 
@@ -104,6 +240,83 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const finalizeGame = useCallback(
+    async (
+      cfg: GameConfig,
+      result: GameResult,
+      termination: TerminationReason,
+      label: string,
+    ) => {
+      const meta = gameMetaRef.current;
+      if (meta.finalized) return;
+      meta.finalized = true;
+
+      setGameActive(false);
+      setThinkingActor(null);
+      enginePoolRef.current.stopAll();
+      setStatusText(label);
+
+      try {
+        // Outcome reward learning (works even when Teacher === 'none'; strict no-op when Learning OFF)
+        const outcomeRes = await brainClientRef.current.applyOutcomeReward(cfg.learning, result);
+        setLearningStats(outcomeRes.stats);
+
+        if (outcomeRes.applied && outcomeRes.metrics) {
+          meta.learningUpdates += 1;
+          meta.totalReward += outcomeRes.metrics.reward;
+          meta.rewardCount += 1;
+          setLastReward(outcomeRes.metrics.reward);
+          setRewardEvent((prev) => ({
+            seq: (prev?.seq ?? 0) + 1,
+            amount: outcomeRes.metrics!.reward,
+            triggerWave: true,
+          }));
+          await persistCurrentLearningState({
+            timestamp: Date.now(),
+            source: 'outcome',
+            opponent: cfg.opponent,
+            teacher: cfg.teacher,
+            reward: outcomeRes.metrics.reward,
+            baseline: outcomeRes.metrics.baseline,
+            advantage: outcomeRes.metrics.advantage,
+            changedEdges: outcomeRes.stats.weights.changedEdges,
+            meanGain: outcomeRes.stats.weights.meanGain,
+            l2Diff: outcomeRes.stats.weights.l2DiffFromInitial,
+            updates: outcomeRes.stats.updates,
+          });
+        }
+
+        const weightsAfter = outcomeRes.stats.weights;
+        const record: GameRecord = {
+          id: meta.id || `game-${Date.now()}`,
+          startedAt: meta.startedAt || Date.now(),
+          endedAt: Date.now(),
+          config: { ...cfg },
+          result,
+          termination,
+          moves: chessRef.current.history(),
+          uciMoves: [...meta.uciMoves],
+          pgn: chessRef.current.pgn(),
+          weightsBefore: meta.weightsBefore ?? weightsAfter,
+          weightsAfter,
+          totalReward: meta.totalReward,
+          meanReward: meta.rewardCount > 0 ? meta.totalReward / meta.rewardCount : 0,
+          rewardCount: meta.rewardCount,
+          learningUpdates: meta.learningUpdates,
+          totalLearningUpdates: outcomeRes.stats.updates,
+          teacherAgreementCount: meta.teacherAgreementCount,
+          teacherEvaluatedMoves: meta.teacherEvaluatedMoves,
+        };
+        await storeRef.current.saveGameRecord(record);
+      } catch (err) {
+        setStorageError(
+          `対局記録の保存エラー: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
+    [persistCurrentLearningState],
+  );
+
   // Chess clock ticker
   useEffect(() => {
     if (!gameActive) return;
@@ -112,27 +325,29 @@ export const App: React.FC = () => {
       setClocks((prev) => {
         const nextVal = Math.max(0, prev[currentTurn] - 1);
         if (nextVal === 0) {
-          setGameActive(false);
-          enginePoolRef.current.stopAll();
-          setStatusText(currentTurn === 'w' ? '時間切れ — 黒の勝ち' : '時間切れ — 白の勝ち');
+          const winner: PieceColor = currentTurn === 'w' ? 'b' : 'w';
+          const result: GameResult = winner === activeConfig.flyColor ? 'fly_win' : 'opponent_win';
+          void finalizeGame(
+            activeConfig,
+            result,
+            'timeout',
+            currentTurn === 'w' ? '時間切れ — 黒の勝ち' : '時間切れ — 白の勝ち',
+          );
         }
         return { ...prev, [currentTurn]: nextVal };
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [gameActive]);
+  }, [gameActive, activeConfig, finalizeGame]);
 
   const finishIfTerminal = useCallback(
     (cfg: GameConfig): boolean => {
       const term = getTermination(chessRef.current, cfg.flyColor);
       if (!term) return false;
-      setGameActive(false);
-      setThinkingActor(null);
-      enginePoolRef.current.stopAll();
-      setStatusText(term.label);
+      void finalizeGame(cfg, term.result, term.reason, term.label);
       return true;
     },
-    [],
+    [finalizeGame],
   );
 
   const stepAiTurns = useCallback(
@@ -143,7 +358,6 @@ export const App: React.FC = () => {
         const currentTurn = chessRef.current.turn();
         const isFlyTurn = currentTurn === cfg.flyColor;
 
-        // Wait for Human input
         if (!isFlyTurn && cfg.opponent === 'human') {
           setThinkingActor(null);
           return;
@@ -162,7 +376,7 @@ export const App: React.FC = () => {
           try {
             const plySeed = 101 + chessRef.current.history().length * 17;
             flyResult = await brainClientRef.current.think(fenBefore, plySeed, {
-              sampleAction: false,
+              sampleAction: cfg.learning,
             });
           } catch (err) {
             if (session !== gameSessionRef.current) return;
@@ -188,6 +402,7 @@ export const App: React.FC = () => {
           if (!applied) return;
           const appliedUci = moveToUci(applied);
           const plyIndex = chessRef.current.history().length;
+          gameMetaRef.current.uciMoves.push(appliedUci);
 
           setFen(chessRef.current.fen());
           setLastMove({ from: applied.from, to: applied.to });
@@ -204,7 +419,7 @@ export const App: React.FC = () => {
               fen: chessRef.current.fen(),
               color: currentTurn,
               actor: 'fly',
-              learned: false, // Phase 4 will enable dopamine weight updates
+              learned: false,
             },
           ]);
 
@@ -222,10 +437,49 @@ export const App: React.FC = () => {
                 if (session !== gameSessionRef.current) return;
                 const teacherReward = evalResult.policy[appliedUci] ?? 0;
                 const teacherTopMatch = evalResult.bestMove === appliedUci;
+                gameMetaRef.current.teacherEvaluatedMoves += 1;
+                if (teacherTopMatch) gameMetaRef.current.teacherAgreementCount += 1;
+                gameMetaRef.current.totalReward += teacherReward;
+                gameMetaRef.current.rewardCount += 1;
                 setLastReward(teacherReward);
+
+                let learned = false;
+                if (cfg.learning) {
+                  const learnRes = await brainClientRef.current.applyTeacherReward(
+                    true,
+                    teacherReward,
+                  );
+                  if (session !== gameSessionRef.current) return;
+                  setLearningStats(learnRes.stats);
+                  if (learnRes.applied && learnRes.metrics) {
+                    learned = true;
+                    gameMetaRef.current.learningUpdates += 1;
+                    setRewardEvent((prev) => ({
+                      seq: (prev?.seq ?? 0) + 1,
+                      amount: teacherReward,
+                      triggerWave: true,
+                    }));
+                    await persistCurrentLearningState({
+                      timestamp: Date.now(),
+                      source: 'teacher',
+                      opponent: cfg.opponent,
+                      teacher: cfg.teacher,
+                      reward: learnRes.metrics.reward,
+                      baseline: learnRes.metrics.baseline,
+                      advantage: learnRes.metrics.advantage,
+                      changedEdges: learnRes.stats.weights.changedEdges,
+                      meanGain: learnRes.stats.weights.meanGain,
+                      l2Diff: learnRes.stats.weights.l2DiffFromInitial,
+                      updates: learnRes.stats.updates,
+                    });
+                  }
+                }
+
                 setMoves((prev) =>
                   prev.map((m) =>
-                    m.ply === plyIndex ? { ...m, teacherReward, teacherTopMatch } : m,
+                    m.ply === plyIndex
+                      ? { ...m, teacherReward, teacherTopMatch, learned }
+                      : m,
                   ),
                 );
               } catch (err) {
@@ -255,6 +509,7 @@ export const App: React.FC = () => {
               setGameActive(false);
               return;
             }
+            gameMetaRef.current.uciMoves.push(bestUci);
             setFen(chessRef.current.fen());
             setLastMove({ from: applied.from, to: applied.to });
             setClocks((prev) => ({
@@ -282,7 +537,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [finishIfTerminal],
+    [finishIfTerminal, persistCurrentLearningState],
   );
 
   const handleStartNewGame = async () => {
@@ -297,6 +552,7 @@ export const App: React.FC = () => {
     setLastMove(null);
     setLastReward(null);
     setTelemetry(null);
+    setRewardEvent(null);
     setClearSeq((s) => s + 1);
     setClocks({ w: cfg.timeControlSeconds, b: cfg.timeControlSeconds });
     setGameActive(false);
@@ -304,6 +560,24 @@ export const App: React.FC = () => {
     setStatusText('エンジンを初期化しています…');
 
     try {
+      await brainClientRef.current.clearEpisode();
+      const { summary: weightsBefore, stats } = await brainClientRef.current.getWeightsSummary();
+      if (session !== gameSessionRef.current) return;
+      setLearningStats(stats);
+
+      gameMetaRef.current = {
+        id: `game-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        startedAt: Date.now(),
+        weightsBefore,
+        totalReward: 0,
+        rewardCount: 0,
+        learningUpdates: 0,
+        teacherAgreementCount: 0,
+        teacherEvaluatedMoves: 0,
+        uciMoves: [],
+        finalized: false,
+      };
+
       const labels = await enginePoolRef.current.configureForGame(cfg);
       if (session !== gameSessionRef.current) return;
       setEngineLabels({ opponent: labels.opponentName, teacher: labels.teacherName });
@@ -319,14 +593,41 @@ export const App: React.FC = () => {
   const handleResign = () => {
     if (!gameActive) return;
     gameSessionRef.current++;
+
+    // Explicit human resignation decides the game (fly_win -> eligible for outcome learning).
+    // Aborting an AI-vs-AI match does NOT decide a winner: discard traces and do NOT apply outcome reward.
+    if (activeConfig.opponent === 'human') {
+      void finalizeGame(activeConfig, 'fly_win', 'resign', '投了 — Fly Brain の勝ち');
+      return;
+    }
+
+    gameMetaRef.current.finalized = true;
     enginePoolRef.current.stopAll();
     setGameActive(false);
     setThinkingActor(null);
-    setStatusText(
-      activeConfig.opponent === 'human'
-        ? '投了 — Fly Brain の勝ち'
-        : '対局を中断（投了）しました',
-    );
+    setStatusText('対局を中断しました（勝敗未確定のため対局結果学習は行いません）');
+    void brainClientRef.current.clearEpisode().catch(() => {
+      // ignore trace clear error on abort
+    });
+  };
+
+  const handleResetWeights = async () => {
+    if (gameActive) return;
+    try {
+      const { stats, payload } = await brainClientRef.current.resetWeights();
+      const savedAt = Date.now();
+      await storeRef.current.resetAll(toPersistedState(payload, savedAt));
+      setLearningStats(stats);
+      setLastSavedAt(savedAt);
+      setLastReward(null);
+      setRewardEvent(null);
+      setStorageError(null);
+      setStatusText('神経結合の重みを初期状態（1.0）へリセットしました');
+    } catch (err) {
+      setStorageError(
+        `リセット保存エラー: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   };
 
   const handleHumanMove = (from: Square, to: Square, promotion?: PromotionPiece) => {
@@ -344,6 +645,7 @@ export const App: React.FC = () => {
     if (!applied) return;
 
     const uci = moveToUci(applied);
+    gameMetaRef.current.uciMoves.push(uci);
     setFen(chessRef.current.fen());
     setLastMove({ from: applied.from, to: applied.to });
     setClocks((prev) => ({
@@ -439,7 +741,7 @@ export const App: React.FC = () => {
           telemetry={telemetry}
           telemetrySeq={telemetrySeq}
           clearSeq={clearSeq}
-          rewardEvent={null}
+          rewardEvent={rewardEvent}
           externalReward={lastReward}
         />
 
@@ -456,7 +758,7 @@ export const App: React.FC = () => {
           {renderPlayer(bottomColor)}
         </section>
 
-        {/* Right: Setup + Move History + Chess-side Neural Info */}
+        {/* Right: Setup + Move History + Chess-side Neural & Learning Status */}
         <aside className="side-column" aria-label="Game controls and notation">
           <GameSetupPanel
             draftConfig={draftConfig}
@@ -467,7 +769,7 @@ export const App: React.FC = () => {
             onResign={handleResign}
           />
           <MoveHistoryPanel moves={moves} />
-          <div className="chess-brain-status">
+          <div className="chess-brain-status" data-testid="learning-status">
             <div>
               モデル構成:{' '}
               <strong>
@@ -486,7 +788,42 @@ export const App: React.FC = () => {
               MBON: <strong>{telemetry ? telemetry.outputSpikes.toLocaleString() : '—'}</strong> /
               計算: <strong>{telemetry ? `${telemetry.elapsedMs.toFixed(0)} ms` : '—'}</strong>
             </div>
-            <div>ドーパミン学習: Phase 4 実装予定（現在オフ・重み固定）</div>
+            <div>
+              学習設定: <strong>{activeConfig.learning ? 'ON' : 'OFF'}</strong>
+              {' · '}
+              更新回数: <strong>{learningStats ? learningStats.updates.toLocaleString() : '0'}</strong>
+              {' '}
+              (教師 {learningStats?.teacherUpdates ?? 0} / 結果 {learningStats?.outcomeUpdates ?? 0})
+            </div>
+            <div>
+              重み状態:{' '}
+              <strong>
+                {learningStats
+                  ? `${learningStats.weights.changedEdges.toLocaleString()} / ${learningStats.weights.edgeCount.toLocaleString()}`
+                  : '0 / 24,576'}
+              </strong>
+              {' · '}
+              L2差分: <strong>{learningStats ? learningStats.weights.l2DiffFromInitial.toFixed(4) : '0.0000'}</strong>
+              {' · '}
+              ID: <code>{learningStats?.weights.checksum ?? '—'}</code>
+            </div>
+            <div>
+              累積報酬: <strong>{learningStats ? learningStats.cumulativeReward.toFixed(3) : '0.000'}</strong>
+              {' · '}
+              最終保存: <strong>{formatTime(lastSavedAt)}</strong>
+            </div>
+            {storageError && <div className="storage-warning">{storageError}</div>}
+            <div className="learning-status-row">
+              <span>IndexedDB 永続化</span>
+              <button
+                type="button"
+                className="btn-reset-weights"
+                disabled={gameActive}
+                onClick={handleResetWeights}
+              >
+                初期重みにリセット
+              </button>
+            </div>
           </div>
         </aside>
       </main>
@@ -508,7 +845,7 @@ export const App: React.FC = () => {
               <li>Stockfish 19 / Stockfish 19 Lite WASM (nmrugg/stockfish.js) — GPL-3.0</li>
               <li>chess.js — BSD-2-Clause</li>
               <li>React / React DOM — MIT</li>
-              <li>MaleCNS connectome reference — CC BY 4.0 (FlyEM &amp; collaborators)</li>
+              <li>MaleCNS v1.0 measured soma coordinates — CC BY 4.0 (FlyEM &amp; collaborators)</li>
             </ul>
             <button type="button" className="btn-primary" onClick={() => setShowLegal(false)}>
               閉じる

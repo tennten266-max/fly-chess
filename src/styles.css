@@ -218,6 +218,38 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.learning-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
+
+.btn-reset-weights {
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #2f2523;
+  border: 1px solid #4d3330;
+  color: #f0b1a8;
+  font-size: 11px;
+}
+
+.btn-reset-weights:hover:not(:disabled) {
+  background: #422b28;
+}
+
+.storage-warning {
+  color: #f4a4a4;
+  background: #3a1f1f;
+  border: 1px solid #663333;
+  border-radius: 5px;
+  padding: 5px 7px;
+  font-size: 11px;
+}
+
 /* Center Column: Chess Board */
 .board-column {
   display: flex;

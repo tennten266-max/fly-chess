@@ -186,7 +186,7 @@ export const GameSetupPanel: React.FC<GameSetupPanelProps> = ({
             <span>純粋実力測定モード（教師なし・重み固定）：Fly Brain単体の実力を検証します</span>
           </>
         ) : draftConfig.teacher === 'none' && draftConfig.learning ? (
-          <span>教師AIが None のため、外部報酬は供給されず重みは変化しません</span>
+          <span>教師AIは None（教師報酬なし）。対局終了時の勝敗結果のみでドーパミン学習を行います</span>
         ) : !draftConfig.learning ? (
           <span>教師AIによる評価・蜜の可視化のみ実施し、神経結合の重みは変更しません</span>
         ) : (
@@ -228,7 +228,7 @@ export const GameSetupPanel: React.FC<GameSetupPanelProps> = ({
           disabled={!gameActive}
           onClick={onResign}
         >
-          投了
+          {activeConfig.opponent === 'human' ? '投了' : '対局中断'}
         </button>
       </div>
     </div>
